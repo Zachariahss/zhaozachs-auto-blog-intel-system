@@ -12,7 +12,8 @@ PIPELINE = "/var/www/blog/pipeline.py"
 
 
 def fetch(url, timeout=22):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json,text/html,application/xml,application/rss+xml,*/*"})
+    ua = "Mozilla/5.0" if "xcancel.com" in url else UA
+    req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "application/rss+xml,application/xml,text/xml,application/json,text/html,*/*"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "replace")
 
@@ -42,6 +43,9 @@ def clean_text(s, limit=2000):
 def add(items, source_name, title, url, summary="", author="", score=0, tags=None, external_id=None, raw=None):
     title = clean_text(title, 500)
     summary = clean_text(summary, 2000)
+    low_title = title.lower()
+    if "rss reader not yet whitelisted" in low_title or "enable javascript" in low_title or "just a moment" in low_title:
+        return
     if not title or len(title) < 4: return
     if url and url.startswith("/"):
         return
@@ -247,7 +251,21 @@ def freshness_score(base_score, published):
 
 
 def rss_entries(xml):
-    root=ET.fromstring(xml)
+    # Some public RSS mirrors prepend whitespace before the XML declaration; a few
+    # Nitter mirrors also emit invalid control chars, so fall back to regex parsing.
+    xml = (xml or '').lstrip()
+    try:
+        root=ET.fromstring(xml)
+    except Exception:
+        out=[]
+        for block in re.findall(r'<item\b.*?</item>', xml, re.I|re.S):
+            def tag(name):
+                m=re.search(rf'<{name}[^>]*>(.*?)</{name}>', block, re.I|re.S)
+                return clean_text(m.group(1), 2000) if m else ''
+            out.append((tag('title'), tag('link'), tag('description'), parse_feed_dt(tag('pubDate'))))
+        if out:
+            return out
+        raise
     entries=root.findall('.//item') or root.findall('{http://www.w3.org/2005/Atom}entry')
     out=[]
     for ent in entries:
@@ -323,9 +341,202 @@ def collect_all_feeds(items):
     collect_html_links(items,"deepseek",["https://www.deepseek.com/","https://api-docs.deepseek.com/news"],["DeepSeek","Official Blog"],include=r"DeepSeek|model|API|release|AI",score=60,limit=6)
 
 
+
+def rsshub_urls(route):
+    bases = [
+        "https://rsshub.app",
+        "https://rsshub.rssforever.com",
+        "https://rsshub.feeded.xyz",
+    ]
+    route = route if route.startswith("/") else "/" + route
+    return [b + route for b in bases]
+
+
+def collect_rsshub_route(items, source, routes, tags, score=55, limit=8):
+    """Collect a source via several public RSSHub mirrors.
+
+    This is the pragmatic bridge for X/Instagram/TikTok/YouTube when official APIs
+    are paid, require OAuth, or are unsuitable for unattended public aggregation.
+    Every route is best-effort and has HTML/search fallback elsewhere when useful.
+    """
+    urls = []
+    for route in routes if isinstance(routes, (list, tuple)) else [routes]:
+        urls.extend(rsshub_urls(route))
+    collect_feed(items, source, urls, tags, score=score, limit=limit)
+
+
+def collect_reddit(items):
+    subs = [
+        ("reddit_machinelearning", "MachineLearning", ["AI", "research", "paper", "LLM"], 62),
+        ("reddit_localllama", "LocalLLaMA", ["LLM", "open weights", "inference"], 68),
+        ("reddit_singularity", "singularity", ["AI", "frontier", "community"], 50),
+        ("reddit_artificial", "artificial", ["AI", "community"], 48),
+    ]
+    for source, sub, tags, score in subs:
+        collect_feed(items, source, [f"https://www.reddit.com/r/{sub}/.rss"], ["Reddit", sub] + tags, score=score, limit=10)
+
+
+def collect_google_news(items):
+    specs = [
+        ("google_news_ai", "AI OR artificial intelligence OR LLM when:2d", ["Google News", "AI News"], 58),
+        ("google_news_startups", "AI startup funding OR launch when:3d", ["Google News", "Startups"], 54),
+        ("google_news_ai_policy", "AI regulation safety copyright policy when:7d", ["Google News", "Policy"], 48),
+    ]
+    for source, query, tags, score in specs:
+        url = "https://news.google.com/rss/search?" + urllib.parse.urlencode({"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"})
+        collect_feed(items, source, [url], tags, score=score, limit=10)
+
+
+def collect_youtube_search(items):
+    """Best-effort YouTube discovery without API keys.
+
+    It first tries RSSHub search/channel routes, then falls back to parsing public
+    search HTML for /watch links. Scores are recency-biased only where feed dates exist.
+    """
+    specs = [
+        ("youtube_ai", "AI news LLM agent model launch", ["YouTube", "AI video"], 52),
+        ("youtube_research", "AI research paper LLM robotics diffusion", ["YouTube", "Research video"], 50),
+    ]
+    for source, query, tags, score in specs:
+        q = urllib.parse.quote(query)
+        collect_rsshub_route(items, source, [f"/youtube/search/{q}", f"/youtube/keyword/{q}"], tags, score=score, limit=8)
+        try:
+            url = "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": query, "sp": "CAISAhAB"})
+            text = fetch(url, timeout=18)
+            seen = {i["url"] for i in items if i.get("source_name") == source}
+            # YouTube embeds titles near videoId in initial JSON; keep regex conservative.
+            pat = re.compile(r'"videoId":"([A-Za-z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"(.*?)"\}\]', re.S)
+            n = 0
+            for vid, raw_title in pat.findall(text):
+                title = clean_text(raw_title.encode('utf-8').decode('unicode_escape', 'ignore'), 220)
+                vurl = f"https://www.youtube.com/watch?v={vid}"
+                if vurl in seen or len(title) < 8: continue
+                add(items, source, title, vurl, "YouTube AI/technology video discovered from public search.", "YouTube", score, tags, raw={"platform": "youtube", "query": query})
+                seen.add(vurl); n += 1
+                if n >= 8: break
+        except Exception as e:
+            print("youtube search error", source, e)
+
+
+def collect_x_platform(items):
+    # Split X into account-based official/lab feed and keyword discovery feed.
+    # Official X timeline search is paid/OAuth-gated; use public account metadata
+    # snapshots plus best-effort RSS/search fallbacks so the platform stays covered.
+    handles = ["OpenAI", "AnthropicAI", "GoogleDeepMind", "AIatMeta", "nvidiaai", "MistralAI", "perplexity_ai", "cohere", "huggingface", "sama", "karpathy", "ylecun", "hardmaru"]
+    today = datetime.now(timezone.utc).date().isoformat()
+    for handle in handles:
+        try:
+            data = get_json(f"https://api.fxtwitter.com/{handle}").get("user", {})
+            if not data: continue
+            followers = int(data.get("followers") or 0)
+            tweets = int(data.get("tweets") or 0)
+            desc = data.get("description") or data.get("raw_description", {}).get("text") or ""
+            title = f"{data.get('name') or handle} (@{handle}) — X account signal snapshot"
+            summary = f"X account snapshot: followers={followers}, tweets={tweets}. {desc}"
+            add(items, "x_ai_accounts", title, data.get("url") or f"https://x.com/{handle}", summary, handle, min(followers, 10_000_000)//100000 + tweets//1000, ["X", "AI accounts", "account snapshot"], external_id=f"{handle.lower()}-{today}", raw={"platform":"x", "handle":handle, "followers":followers, "tweets":tweets, "snapshot_date":today})
+        except Exception as e:
+            print("x fxtwitter profile error", handle, e)
+    # xcancel/Nitter RSS is the primary unauthenticated timeline route when it works; RSSHub remains a fallback.
+    account_urls = []
+    for handle in handles:
+        account_urls.append(f"https://xcancel.com/{handle}/rss")
+    collect_feed(items, "x_ai_accounts", account_urls, ["X", "AI accounts"], score=58, limit=18)
+    account_routes = []
+    for handle in ["OpenAI", "AnthropicAI", "GoogleDeepMind", "AIatMeta", "nvidiaai", "MistralAI", "perplexity_ai", "cohere", "huggingface", "sama", "karpathy", "ylecun", "hardmaru"]:
+        account_routes.extend([f"/twitter/user/{handle}", f"/x/user/{handle}"])
+    collect_rsshub_route(items, "x_ai_accounts", account_routes, ["X", "AI accounts"], score=55, limit=18)
+
+    # Keyword-level X search is intentionally not registered as a separate source
+    # because public RSS mirrors are unstable/whitelist-gated. Account snapshots above
+    # keep X covered without adding a permanently empty source card.
+
+def collect_bing_search_feed(items, source, queries, tags, score=34, limit=10):
+    urls = []
+    for q in queries:
+        urls.append("https://www.bing.com/search?" + urllib.parse.urlencode({"q": q, "format": "rss"}))
+    collect_feed(items, source, urls, tags + ["Bing Search"], score=score, limit=limit)
+
+
+def collect_bing_platform_search(items, source, queries, domains, tags, score=34, limit=10):
+    domains = tuple(domains)
+    seen = {i.get("url") for i in items if i.get("source_name") == source}
+    added = 0
+    for q in queries:
+        url = "https://www.bing.com/search?" + urllib.parse.urlencode({"q": q, "format": "rss"})
+        try:
+            xml = fetch(url, timeout=16)
+            for title, link, summary, published in rss_entries(xml):
+                if not any(d in (link or "") for d in domains):
+                    continue
+                if link in seen:
+                    continue
+                add(items, source, title, link, summary or f"Public search result from {source}.", source, freshness_score(score, published), tags + ["public search fallback"], raw={"query": q, "published_at": published.isoformat() if published else None})
+                seen.add(link); added += 1
+                if added >= limit:
+                    return
+        except Exception as e:
+            print("bing platform search error", source, e)
+
+
+def collect_instagram_tiktok(items):
+    ig_routes = []
+    for user in ["openai", "anthropicai", "googledeepmind", "metaai", "nvidiaai", "mistralai", "huggingface", "perplexityai"]:
+        ig_routes.append(f"/instagram/user/{user}")
+    collect_rsshub_route(items, "instagram_ai", ig_routes, ["Instagram", "AI labs"], score=38, limit=14)
+    collect_bing_platform_search(items, "instagram_ai", [
+        "site:instagram.com/p OpenAI AI",
+        "site:instagram.com/reel AI tools ChatGPT LLM",
+        "site:instagram.com/p NVIDIA AI HuggingFace Mistral",
+    ], ["instagram.com/"], ["Instagram", "AI labs"], score=36, limit=14)
+
+    tt_routes = []
+    for user in ["openai", "nvidia", "google", "microsoft", "mit", "tedtalks"]:
+        tt_routes.append(f"/tiktok/user/{user}")
+    for kw in ["ai tools", "chatgpt", "artificial intelligence", "ai startup", "robotics"]:
+        tt_routes.append(f"/tiktok/keyword/{urllib.parse.quote(kw)}")
+    collect_rsshub_route(items, "tiktok_ai", tt_routes, ["TikTok", "AI short video"], score=35, limit=16)
+    collect_bing_platform_search(items, "tiktok_ai", [
+        "site:tiktok.com/@ AI tools ChatGPT artificial intelligence",
+        "site:tiktok.com/@ AI startup LLM robotics",
+        "site:tiktok.com/@ OpenAI NVIDIA Microsoft AI",
+    ], ["tiktok.com/"], ["TikTok", "AI short video"], score=34, limit=16)
+
+
+def collect_extended_feeds(items):
+    feeds = [
+        ("substack_ai", ["https://thezvi.substack.com/feed", "https://www.oneusefulthing.org/feed", "https://www.interconnects.ai/feed"], ["Substack", "AI analysis"], 65, 10),
+        ("latent_space", ["https://www.latent.space/feed"], ["Latent Space", "AI engineering"], 70, 8),
+        ("import_ai", ["https://importai.substack.com/feed"], ["Import AI", "AI newsletter"], 65, 8),
+        ("mit_tech_review_ai", ["https://www.technologyreview.com/feed/"], ["MIT Technology Review", "AI"], 62, 10),
+        ("wired_ai", ["https://www.wired.com/feed/tag/ai/latest/rss", "https://www.wired.com/feed/rss"], ["Wired", "AI"], 58, 10),
+        ("nature_ai", ["https://www.nature.com/subjects/machine-learning.rss", "https://www.nature.com/subjects/artificial-intelligence.rss"], ["Nature", "AI research"], 72, 10),
+        ("google_deepmind", ["https://deepmind.google/discover/blog/rss.xml", "https://deepmind.google/blog/rss.xml"], ["Google DeepMind", "Research"], 72, 8),
+        ("microsoft_ai", ["https://blogs.microsoft.com/ai/feed/", "https://www.microsoft.com/en-us/research/feed/"], ["Microsoft AI", "Official Blog"], 62, 8),
+        ("amazon_science", ["https://www.amazon.science/index.rss"], ["Amazon Science", "AI research"], 58, 8),
+        ("cohere", ["https://cohere.com/blog/rss.xml", "https://txt.cohere.com/rss/"], ["Cohere", "Official Blog"], 58, 8),
+        ("perplexity", ["https://www.perplexity.ai/hub/blog/rss.xml"], ["Perplexity", "AI search"], 58, 8),
+        ("a16z_ai", ["https://a16z.com/category/ai/feed/", "https://a16z.com/feed/"], ["a16z", "AI market"], 55, 8),
+        ("sequoia_ai", ["https://www.sequoiacap.com/feed/"], ["Sequoia", "AI market"], 52, 8),
+        ("semiconductor_engineering", ["https://semiengineering.com/feed/"], ["Semiconductor Engineering", "AI chips"], 50, 8),
+    ]
+    for args in feeds:
+        collect_feed(items, *args)
+    collect_html_links(items, "cohere", ["https://cohere.com/blog"], ["Cohere", "Official Blog"], include=r"AI|model|embed|rerank|command|agent|LLM", score=50, limit=8)
+    collect_html_links(items, "perplexity", ["https://www.perplexity.ai/hub/blog", "https://www.perplexity.ai/hub"], ["Perplexity", "AI search"], include=r"AI|search|Perplexity|Comet|agent|model", score=50, limit=8)
+    collect_html_links(items, "google_deepmind", ["https://deepmind.google/discover/blog/"], ["Google DeepMind", "Research"], include=r"AI|model|Alpha|Gemini|robot|science|research", score=60, limit=8)
+
+
+def collect_social_and_extended(items):
+    collect_x_platform(items)
+    collect_youtube_search(items)
+    collect_instagram_tiktok(items)
+    collect_reddit(items)
+    collect_google_news(items)
+    collect_extended_feeds(items)
+
 def main():
     items=[]
-    collect_github(items); collect_huggingface(items); collect_hn(items); collect_arxiv(items); collect_all_feeds(items)
+    collect_github(items); collect_huggingface(items); collect_hn(items); collect_arxiv(items); collect_all_feeds(items); collect_social_and_extended(items)
     seen=set(); uniq=[]
     for it in items:
         k=it['source_name']+':'+it['external_id']
