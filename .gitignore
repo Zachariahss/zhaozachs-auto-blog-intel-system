@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.bak*
+.env
+.env.*
+!.env.example
+.my.cnf
+cache/
+posts/
+posts.json
+stats.json
+sources.json
+*.log
+.DS_Store

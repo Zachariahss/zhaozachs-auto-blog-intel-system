@@ -1,0 +1,14 @@
+# Put this inside the zhaozachs.com route block, before SPA fallback.
+handle_path /api/intel/* {
+    reverse_proxy 127.0.0.1:8091
+}
+
+handle_path /post/* {
+    root * /var/www/blog/posts
+    rewrite * {path}.html
+    file_server
+}
+
+root * /var/www/blog
+try_files {path} /index.html
+file_server

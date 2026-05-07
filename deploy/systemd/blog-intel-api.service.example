@@ -1,0 +1,20 @@
+# /etc/systemd/system/blog-intel-api.service
+[Unit]
+Description=Zach Blog Intelligence API
+After=network.target mysql.service
+
+[Service]
+Type=simple
+User=zachzhao
+WorkingDirectory=/opt/blog-intel-api
+Environment=BLOG_INTEL_HOST=127.0.0.1
+Environment=BLOG_INTEL_PORT=8091
+Environment=BLOG_INTEL_DB=blog_intel
+Environment=BLOG_INTEL_USER=blog_intel
+Environment=BLOG_POSTS_PATH=/var/www/blog/posts.json
+ExecStart=/usr/bin/python3 /opt/blog-intel-api/server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
